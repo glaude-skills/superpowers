@@ -69,6 +69,7 @@ Then announce "Using [skill] to [purpose]" and follow the skill exactly. If it h
 | 리뷰 수정 루프, 재시도해도 실패한 단계 | `references/subagents.md` | 리뷰 수정은 두 라운드까지 하고 남은 지적은 사용자에게 넘긴다. 실패한 단계는 건너뛰지 않고 보고한다 |
 | 정리, 마무리, clear, compact 신호, 조정 세션의 머지와 디스패치와 결정 | `references/session-handoff.md` | 재개 프롬프트 파일은 통째로 덮어쓰고 8 KB 안에 둔다. 답하기 전에 재개 프롬프트 파일, 상태 파일 `## Next`, 메모리를 먼저 갱신한다. 방식을 말하지 않았으면 clear 와 compact 중 하나를 까닭과 함께 한 줄로 권한다 |
 | 세션이 "방금 clear 했으니 이어서" 로 시작 | `references/session-handoff.md` | 이 프로젝트의 재개 프롬프트 파일을 먼저 읽고 그 첫 단계를 따른다 |
+| 세션을 닫거나 다른 세션에 인계, 디스크 부족, 워크트리 정리 요청 | `../finishing-a-development-branch/references/worktree-sweep.md` | `sweep-worktrees` 로 저장소의 워크트리 전체를 훑는다. 보관과 삭제는 스크립트가 하고, `--force` 와 `rm -rf` 를 손으로 쓰지 않는다 |
 | 몇 시간 이어지는 작업 시작, 사용 한도 후 재개 | `references/usage-limit-wake.md` | 깨우기 목록 파일이 있는 머신이면 이 세션을 프로젝트 항목으로 등록하고 사용자에게 한 줄로 알린다 |
 | superpowers 스킬 수정 | `references/editing-skills.md` | 포크 클론을 고치고 활성 캐시에 복사한 뒤, 버전 3곳과 README 이력을 올려 같은 턴에 push 하고 PR 로 `main` 에 넣는다 |
 | 화면, 레이아웃, 스타일처럼 보이는 것을 만들거나 바꾼다 | `references/design-mockups.md` | 코드보다 먼저 claude.ai 목업을 게시하고 명시적 승인을 받는다 |

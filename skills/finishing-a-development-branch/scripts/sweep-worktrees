@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# sweep-worktrees: find the worktrees of this repo that are finished, wherever
+# they live, and remove them without losing the files Git does not have
+# (references/worktree-sweep.md).
+#
+# Report (default, deletes nothing), one line per worktree:
+#   removable  <path>  (<branch>) merged into <base>
+#   keep       <path>  (<branch>) <reason>
+#
+# Remove:
+#   sweep-worktrees --archive DIR --remove --all          every removable one
+#   sweep-worktrees --archive DIR --remove PATH...        these; a branch that is
+#                                                         pushed but not merged is
+#                                                         accepted when named
+#
+# Before a worktree is removed, every untracked and ignored file is copied to
+# DIR/<name>-<sha>/ under the same relative path and compared by content, tracked
+# edits are saved as _uncommitted.patch, and links (symlinks, Windows junctions)
+# are recorded in _links.txt and unlinked, so nothing behind them is deleted.
+# Any step that fails keeps the worktree. Branches are never deleted.
+#
+# Never removed, named or not: commits that are on no remote, a locked worktree,
+# a nested repository, unresolved conflicts, a path a running process names, and
+# anything changed within --idle-hours (default 12).
+#
+# Options: --base REF (default: the remote's default branch), --idle-hours N,
+#          --skip NAME (an ignored folder not worth archiving; repeatable),
+#          --no-fetch
+# Exit: 0 done, 1 something asked for was kept, 2 usage.
+set -uo pipefail
+
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+
+base="" idle=12 fetch=1 archive="" remove=0 all=0
+skip="node_modules .godot .gradle .venv __pycache__ .pytest_cache .next"
+names=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base) base=${2:-}; shift 2 || usage ;;
+    --idle-hours) idle=${2:-}; shift 2 || usage ;;
+    --archive) archive=${2:-}; shift 2 || usage ;;
+    --skip) skip="$skip ${2:-}"; shift 2 || usage ;;
+    --no-fetch) fetch=0; shift ;;
+    --remove) remove=1; shift ;;
+    --all) all=1; shift ;;
+    -*) usage ;;
+    *) names+=("$1"); shift ;;
+  esac
+done
+case "$idle" in '' | *[!0-9]*) usage ;; esac
+if [ $remove -eq 1 ]; then
+  [ -n "$archive" ] || { echo "sweep-worktrees: --remove needs --archive DIR" >&2; exit 2; }
+  [ $all -eq 1 ] || [ ${#names[@]} -gt 0 ] || { echo "sweep-worktrees: --remove needs --all or a path" >&2; exit 2; }
+elif [ ${#names[@]} -gt 0 ] || [ $all -eq 1 ]; then
+  usage
+fi
+
+common=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || { echo "sweep-worktrees: not in a git repository" >&2; exit 2; }
+current=$(git rev-parse --show-toplevel 2>/dev/null || true)
+g() { git --git-dir="$common" "$@"; }
+# In a worktree. This repo registered it, so an exFAT or network drive that records
+# no owner must not make it unreadable; the exception lasts for this command only.
+w() { local d=$1; shift; git -c safe.directory="$d" -C "$d" "$@"; }
+[ $fetch -eq 0 ] || g fetch -q origin || echo "warning: fetch failed, judging by the last known remote state" >&2
+if [ -z "$base" ]; then
+  base=$(g symbolic-ref -q --short refs/remotes/origin/HEAD || true)
+  for b in origin/main origin/master origin/dev; do
+    [ -n "$base" ] || ! g rev-parse -q --verify "$b" >/dev/null || base=$b
+  done
+fi
+g rev-parse -q --verify "$base^{commit}" >/dev/null || { echo "sweep-worktrees: no base '$base'; pass --base REF" >&2; exit 2; }
+
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; *) windows=0 ;; esac
+abs() { (cd "$1" 2>/dev/null && pwd -P); }
+# One spelling for a path in any form (C:\a, C:/a, /c/a), to compare and search.
+norm() { tr '\\' '/' | sed -E 's#//+#/#g; s#(^|[^A-Za-z0-9])([A-Za-z]):/#\1/\2/#g' | if [ $windows -eq 1 ]; then tr 'A-Z' 'a-z'; else cat; fi; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Command lines (and on Linux working directories) of every process but this run.
+{
+  if [ $windows -eq 1 ]; then
+    powershell -NoProfile -Command '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }' </dev/null
+  else
+    ps -axww -o args=
+    for p in /proc/[0-9]*; do [ "${p#/proc/}" = $$ ] || readlink "$p/cwd"; done
+  fi
+} 2>/dev/null | grep -v 'sweep-worktrees' | norm > "$tmp/procs"
+[ -s "$tmp/procs" ] || { echo "sweep-worktrees: cannot list processes, so cannot tell what is in use" >&2; exit 2; }
+
+in_use() { # a process names the path itself or something under it
+  P=$(printf '%s' "$1" | norm) awk '
+    { s = $0
+      while ((i = index(s, ENVIRON["P"])) > 0) {
+        s = substr(s, i + length(ENVIRON["P"]))
+        if (s !~ /^[A-Za-z0-9._-]/) { found = 1; exit }
+      } }
+    END { exit !found }' "$tmp/procs"
+}
+
+# judge PATH LOCKED NAMED: prints "STATE<TAB>reason"; STATE is merged, pushed or
+# keep. Reading every file is slow, so only a worktree that could go is searched.
+judge() {
+  local wt=$1 head gd state why recent
+  [ "$2" = 0 ] || { printf 'keep\tlocked'; return; }
+  [ -d "$wt" ] || { printf 'keep\tfolder is missing (an unplugged drive, or run git worktree prune)'; return; }
+  head=$(w "$wt" rev-parse HEAD 2>/dev/null) || { printf 'keep\tgit cannot read it'; return; }
+  in_use "$(abs "$wt")" && { printf 'keep\ta running process names it'; return; }
+  if g merge-base --is-ancestor "$head" "$base"; then state=merged why="merged into $base"
+  elif [ -n "$(g branch -r --contains "$head" | head -1)" ]; then state=pushed why="not merged into $base, commits are on a remote"
+  else printf 'keep\tcommits are on no remote'; return; fi
+  [ $state = merged ] || [ "$3" = 1 ] || { printf 'pushed\t%s' "$why"; return; }
+
+  gd=$(w "$wt" rev-parse --absolute-git-dir)
+  recent=$(find "$gd/HEAD" "$gd/logs/HEAD" -mmin "-$((idle * 60))" 2>/dev/null | head -1)
+  [ -z "$recent" ] || { printf 'keep\t%s, but commit or checkout within %sh' "$why" "$idle"; return; }
+  [ -z "$(w "$wt" ls-files -u | head -1)" ] || { printf 'keep\tunresolved conflicts'; return; }
+  if [ -f "$wt/.gitmodules" ] && w "$wt" submodule status 2>/dev/null | grep -qv '^-'; then printf 'keep\tchecked-out submodules'; return; fi
+  if w "$wt" ls-files --others 2>/dev/null | grep '/$' >/dev/null; then printf 'keep\ta nested repository inside'; return; fi
+  recent=$(find "$wt" -type f -mmin "-$((idle * 60))" ! -path "$wt/.git" 2>/dev/null | head -1)
+  [ -z "$recent" ] || { printf 'keep\t%s, but changed within %sh: %s' "$why" "$idle" "${recent#"$wt"/}"; return; }
+  printf '%s\t%s' "$state" "$why"
+}
+
+paths=() branches=() locks=() n=0
+add_row() { [ -z "$p" ] || { paths+=("$p"); branches+=("$br"); locks+=("$lk"); }; }
+p="" br="" lk=0
+while IFS= read -r line; do
+  case "$line" in
+    'worktree '*) add_row; p=${line#worktree }; br=detached; lk=0 ;;
+    'branch '*) br=${line#branch refs/heads/} ;;
+    locked*) lk=1 ;;
+  esac
+done < <(g worktree list --porcelain)
+add_row
+
+wanted=" "
+for name in ${names[@]+"${names[@]}"}; do
+  a=$(abs "$name"); hit=0
+  for ((i = 1; i < ${#paths[@]}; i++)); do [ -z "$a" ] || [ "$(abs "${paths[i]}")" != "$a" ] || { wanted="$wanted$i "; hit=1; }; done
+  [ $hit -eq 1 ] || { echo "sweep-worktrees: not a linked worktree of this repo: $name" >&2; exit 2; }
+done
+
+[ ${#paths[@]} -gt 1 ] || { echo "no linked worktrees"; exit 0; }
+
+# The first entry is the main checkout. Judge the others, four at a time.
+for ((i = 1; i < ${#paths[@]}; i++)); do
+  case "$wanted" in *" $i "*) named=1 ;; *) named=0 ;; esac
+  judge "${paths[i]}" "${locks[i]}" $named > "$tmp/$i" &
+  n=$((n + 1)); [ $((n % 4)) -ne 0 ] || wait
+done
+wait
+
+take() { # take PATH BRANCH: archive, verify, unlink, remove
+  local wt=$1 head dst list links l
+  head=$(w "$wt" rev-parse HEAD) || return 1
+  dst="$archive/$(basename "$wt")-${head:0:9}"
+  [ ! -e "$dst" ] || dst="$dst-$(date +%Y%m%d%H%M%S)"
+  list="$tmp/list" links="$tmp/links"
+
+  find "$wt" -type l > "$links" 2>/dev/null || { echo "could not read every folder"; return 1; }
+  { w "$wt" -c core.quotepath=false ls-files --others --exclude-standard
+    w "$wt" -c core.quotepath=false ls-files --others --ignored --exclude-standard \
+      | SKIP="$skip" awk 'BEGIN { n = split(ENVIRON["SKIP"], a, " "); for (i = 1; i <= n; i++) drop[a[i]] = 1 }
+          { m = split($0, d, "/"); for (i = 1; i < m; i++) if (d[i] in drop) next; print }'
+  } | W="$wt/" awk 'FILENAME != "-" { link[substr($0, length(ENVIRON["W"]) + 1)] = 1; next }
+      { m = split($0, d, "/"); q = d[1]; for (i = 1; i <= m; i++) { if (q in link) next; q = q "/" d[i + 1] } print "./" $0 }' "$links" - > "$list"
+
+  mkdir -p "$dst" 2>/dev/null || { echo "cannot write $dst"; return 1; }
+  { echo "path: $wt"; echo "branch: $2"; echo "head: $head"; echo "archived: $(date '+%Y-%m-%d %H:%M')"; } > "$dst/_worktree.txt" || return 1
+  if ! w "$wt" diff --quiet HEAD; then
+    w "$wt" diff --binary HEAD > "$dst/_uncommitted.patch" && [ -s "$dst/_uncommitted.patch" ] || { echo "could not save the uncommitted edits"; return 1; }
+  fi
+  if [ -s "$links" ]; then
+    while IFS= read -r l; do printf '%s -> %s\n' "${l#"$wt"/}" "$(readlink "$l")"; done < "$links" > "$dst/_links.txt" || return 1
+  fi
+  if [ -s "$list" ]; then
+    (cd "$wt" && tar -cf - -T "$list") 2>/dev/null | (cd "$dst" && tar -xf -) 2>/dev/null
+    (cd "$wt" && git hash-object --no-filters --stdin-paths < "$list") > "$tmp/a" 2>/dev/null || { echo "could not read every file"; return 1; }
+    (cd "$dst" && git hash-object --no-filters --stdin-paths < "$list") > "$tmp/b" 2>/dev/null || { echo "the copy in $dst is incomplete"; return 1; }
+    cmp -s "$tmp/a" "$tmp/b" || { echo "the copy in $dst differs"; return 1; }
+  fi
+
+  # Unlink first: a recursive delete that follows a junction empties its target.
+  while IFS= read -r l; do
+    if [ $windows -eq 1 ] && [ -d "$l" ]; then MSYS_NO_PATHCONV=1 cmd /c rmdir "$(cygpath -w "$l")" </dev/null >/dev/null 2>&1; else rm -f "$l"; fi
+    [ ! -L "$l" ] || { echo "could not unlink $l"; return 1; }
+  done < "$links"
+  g -c safe.directory="$wt" worktree remove --force "$wt" 2>"$tmp/err" && [ ! -e "$wt" ] || { echo "archived to $dst, not fully removed: $(head -1 "$tmp/err")"; return 1; }
+  echo "$(wc -l < "$list" | tr -d ' ') files archived to $dst"
+}
+
+if [ $remove -eq 1 ]; then
+  mkdir -p "$archive" 2>/dev/null && archive=$(abs "$archive") && [ -n "$archive" ] || { echo "sweep-worktrees: cannot write to the archive folder" >&2; exit 1; }
+fi
+rc=0
+for ((i = 1; i < ${#paths[@]}; i++)); do
+  wt=${paths[i]} br=${branches[i]}
+  IFS=$'\t' read -r state why < "$tmp/$i" || true
+  [ "$wt" != "$current" ] || { state=keep; why="this session is in it"; }
+  named=0; case "$wanted" in *" $i "*) named=1 ;; esac
+  if [ $remove -eq 1 ] && { { [ $named -eq 1 ] && [ "$state" != keep ]; } || { [ $all -eq 1 ] && [ "$state" = merged ]; }; }; then
+    if msg=$(take "$wt" "$br"); then echo "removed    $wt  ($br) $msg"; else echo "keep       $wt  ($br) $msg"; rc=1; fi
+  elif [ "$state" = merged ]; then
+    echo "removable  $wt  ($br) $why"
+  else
+    echo "keep       $wt  ($br) $why"
+    [ $named -eq 0 ] || rc=1
+  fi
+done
+exit $rc
