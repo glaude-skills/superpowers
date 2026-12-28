@@ -302,9 +302,17 @@ git worktree remove "$WORKTREE_PATH"
 git worktree prune  # Self-healing: clean up any stale registrations
 ```
 
-**If removal is refused** (`contains modified or untracked files`): the
-worktree holds files that exist nowhere else — uncommitted plans, notes,
-or scratch work. Never `--force` on your own initiative. Show your human
+**If removal is refused and the branch is merged:** archive, then remove. Do not
+ask: the script copies those files out and compares them first (fork policy,
+2026-12-28):
+
+```bash
+bash <this skill's folder>/scripts/sweep-worktrees --archive <archive folder> --idle-hours 0 --remove "$WORKTREE_PATH"
+```
+
+**If removal is refused** (`contains modified or untracked files`) **and the
+branch is not merged:** the worktree holds files that exist nowhere else:
+uncommitted plans, notes, or scratch work. Never `--force` on your own initiative. Show your human
 partner what is at stake and ask:
 
 ```bash
@@ -327,7 +335,13 @@ Carry out the choice, then remove the worktree.
 
 **Otherwise:** The host environment or another session owns this
 workspace — leave it in place. If your platform provides a workspace-exit
-tool, use it.
+tool, use it. The sweep below removes it once its work is merged.
+
+**When you close the session, hand its work to another session, or the disk
+runs low** (fork policy, 2026-12-28): sweep every worktree of the repo, wherever
+it lives. Read `references/worktree-sweep.md` and follow it. Worktrees merged
+through a bundle, reused under another branch, or left by a closed session never
+pass through this step, and only the sweep removes them.
 
 **After the PR/MR merges** (Option 2's worktree is kept until then): when
 your partner says it merged, or you see it merged, prove it first —
@@ -365,7 +379,7 @@ Detached HEAD: the default (push as a new branch + PR/MR) maps to the Option 2 r
 | "They seem done with this feature, so I'll offer to discard it" | Never offer it. Discard happens only when your human partner asks for it in so many words. |
 | "'Yeah, get rid of it' counts as confirmation" | Only the typed word `discard` authorizes deletion. |
 | "The PR is up, so the worktree is clutter now" | PR feedback gets fixed in that worktree. It stays until the work lands. |
-| "This other worktree looks stale — I'll clean it too" | Clean up only worktrees under `.worktrees/` or `worktrees/`. Everything else belongs to the host. |
+| "This other worktree looks stale — I'll clean it too" | Looks are not the test. This step removes only this work's worktree. The others go through the sweep (`references/worktree-sweep.md`), which checks merge state, running processes and recent changes. |
 | "Removal refused — `--force` is just finishing the cleanup" | The refusal means files exist only in that worktree. `--force` destroys them permanently. Show your human partner and ask. |
 | "The merged-result failure is probably flaky" | A failing merged result stops everything. Branch and worktree stay put while you investigate. |
 | "The base branch is obviously main" | Check the fork point (`git merge-base`, the plan, the upstream). Ask only when they disagree. |
